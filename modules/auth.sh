@@ -102,6 +102,95 @@ auth_marker_line() {
     echo "# quickvps-auth-$1 $2"
 }
 
+# Print "<start> <end>" for the block whose opening line is $2 in config $1
+auth_block_range() {
+    awk -v s="$2" '
+        function count(x, re,   t) { t = x; return gsub(re, "", t) }
+        NR >= s {
+            line = $0; sub(/#.*/, "", line)
+            depth += count(line, "[{]") - count(line, "[}]")
+            if (depth <= 0) { print s, NR; exit }
+        }
+    ' "$1"
+}
+
+# Count proxy_pass directives between lines $2 and $3 of config $1
+auth_count_proxies() {
+    sed -n "$2,$3p" "$1" | sed 's/#.*//' | grep -cE '^[[:space:]]*proxy_pass[[:space:]]' || true
+}
+
+# After every proxy_pass between lines $2..$3 of config $1, add tagged lines that stop the
+# browser's basic-auth credentials from reaching the upstream (and the upstream's
+# WWW-Authenticate from reaching the browser). Locations that already set an Authorization
+# header are left alone. Lines are tagged "# quickvps-auth-hdr <tag $4>" for removal.
+#
+# Needed per location: nginx does not inherit proxy_set_header from the server level into a
+# location that has proxy_set_header directives of its own, which every proxy template has.
+auth_add_proxy_headers() {
+    local config="$1" tmp
+    tmp=$(mktemp)
+    START="$2" END="$3" TAG="$4" awk '
+        function count(x, re,   t) { t = x; return gsub(re, "", t) }
+        NR == FNR {
+            if (FNR < ENVIRON["START"] || FNR > ENVIRON["END"]) next
+            line = $0; sub(/#.*/, "", line)
+            if (line ~ /^[ \t]*location[ \t].*[{]/) { sp++; stack[sp] = FNR; sdepth[sp] = depth + 1 }
+            cur = sp ? stack[sp] : 0
+            if (line ~ /^[ \t]*proxy_set_header[ \t]+Authorization[ \t]/) has[cur] = 1
+            if (line ~ /^[ \t]*proxy_pass[ \t]/) pp[FNR] = cur
+            depth += count(line, "[{]") - count(line, "[}]")
+            while (sp && depth < sdepth[sp]) sp--
+            next
+        }
+        {
+            print
+            if ((FNR in pp) && !has[pp[FNR]]) {
+                indent = substr($0, 1, match($0, /[^ \t]/) - 1)
+                print indent "proxy_set_header Authorization \"\"; # quickvps-auth-hdr " ENVIRON["TAG"]
+                print indent "proxy_hide_header WWW-Authenticate; # quickvps-auth-hdr " ENVIRON["TAG"]
+            }
+        }
+    ' "$config" "$config" > "$tmp" && cat "$tmp" > "$config"
+    rm -f "$tmp"
+}
+
+# Opening line of the block for scope tag $2 ("server" or a location path) in config $1
+auth_scope_open_line() {
+    local config="$1" tag="$2"
+    if [[ "$tag" == "server" ]]; then
+        find_target_server_block "$config"
+    else
+        local path_re="${tag//./\\.}"
+        grep -nE "^[[:space:]]*location[[:space:]]+(\^~[[:space:]]+)?$path_re[[:space:]]*\{[[:space:]]*$" "$config" | head -n 1 | cut -d: -f1
+    fi
+}
+
+# Make sure every scope that still has auth enabled keeps its proxy headers
+# (after another scope's tagged headers were removed)
+auth_reapply_proxy_headers() {
+    local config="$1" tag open range start end
+    while IFS= read -r tag; do
+        open=$(auth_scope_open_line "$config" "$tag") || continue
+        [[ -n "$open" ]] || continue
+        range=$(auth_block_range "$config" "$open")
+        read -r start end <<< "$range"
+        if [[ "$(auth_count_proxies "$config" "$start" "$end")" -gt 0 ]]; then
+            auth_add_proxy_headers "$config" "$start" "$end" "$tag"
+        fi
+    done < <(sed -n 's/^[[:space:]]*# quickvps-auth-begin //p' "$config" | sed 's/[[:space:]]*$//')
+}
+
+auth_remove_proxy_headers() {
+    local config="$1" tmp
+    tmp=$(mktemp)
+    TAG="$2" awk '
+        { t = $0; sub(/[ \t]+$/, "", t) }
+        t ~ /# quickvps-auth-hdr / && substr(t, index(t, "# quickvps-auth-hdr ") + 20) == ENVIRON["TAG"] { next }
+        { print }
+    ' "$config" > "$tmp" && cat "$tmp" > "$config"
+    rm -f "$tmp"
+}
+
 auth_add_user() {
     local config_path
     auth_resolve_domain config_path || return 1
@@ -192,6 +281,17 @@ auth_enable() {
         indent="    "
     fi
 
+    local scope_range scope_start scope_end proxies
+    scope_range=$(auth_block_range "$config_path" "$insert_after")
+    read -r scope_start scope_end <<< "$scope_range"
+    proxies=$(auth_count_proxies "$config_path" "$scope_start" "$scope_end")
+    if [[ "$proxies" -gt 0 ]]; then
+        echo -e "${YELLOW}⚠️ This scope reverse-proxies to an application. Apps with their own login that answer"
+        echo -e "   with HTTP 401 (e.g. Wazuh, Grafana, OpenSearch/Kibana dashboards) do not work behind basic auth:"
+        echo -e "   browsers drop the basic-auth password on any upstream 401 and keep asking for it."
+        echo -e "   Prefer the app's own login, a VPN/IP allowlist, or a cookie-based gate (Cloudflare Access, Authelia).${NC}"
+    fi
+
     # Make sure somebody can log in
     if [[ "$(auth_user_count "$DOMAIN")" -eq 0 ]]; then
         echo -e "${CYAN}No users yet for $DOMAIN. Creating the first one.${NC}"
@@ -228,6 +328,10 @@ auth_enable() {
 
     backup="$config_path.bak.$(date +%Y%m%d%H%M%S)"
     cp -p "$config_path" "$backup"
+    # Headers first: they go after proxy_pass lines, which all come after $insert_after
+    if [[ "$proxies" -gt 0 ]]; then
+        auth_add_proxy_headers "$config_path" "$scope_start" "$scope_end" "$tag"
+    fi
     local tmp
     tmp=$(mktemp)
     awk -v n="$insert_after" -v f="$snippet_file" '
@@ -273,6 +377,8 @@ auth_disable() {
         !skip { print }
     ' "$config_path" > "$tmp" && cat "$tmp" > "$config_path"
     rm -f "$tmp"
+    auth_remove_proxy_headers "$config_path" "$tag"
+    auth_reapply_proxy_headers "$config_path"
 
     if nginx_test_and_reload "mv -f $(printf '%q' "$backup") $(printf '%q' "$config_path")"; then
         rm -f "$backup"

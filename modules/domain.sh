@@ -1048,6 +1048,11 @@ add_subdirectory() {
         snippet_content=$(sed -e "$strip_filter" "${proxy_args[@]}" \
             -e "s|__PATH_NOSLASH__|$path_noslash|g" -e "s|__PATH__|$SUBDIR_PATH|g" \
             "$NGINX_TEMPLATE_DIR/location_proxy.conf.template")
+        # Site-wide basic auth is on: keep its credentials away from this upstream too (see auth.sh)
+        if grep -qE '^[[:space:]]*# quickvps-auth-begin server[[:space:]]*$' "$config_path"; then
+            snippet_content=$(printf '%s\n' "$snippet_content" | sed \
+                's|^\([[:space:]]*\)proxy_pass .*|&\n\1proxy_set_header Authorization ""; # quickvps-auth-hdr server\n\1proxy_hide_header WWW-Authenticate; # quickvps-auth-hdr server|')
+        fi
     else
         sub_docroot="${DOCROOT:-}"
         if ! prompt_value sub_docroot "Enter document root for this path"; then

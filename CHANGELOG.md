@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `domain add-subdir` inserts the location into the HTTPS server block after Certbot has split the config
 - `docker setup` (standalone) no longer writes to `/docker-compose.yml`; it installs into a chosen directory and fills in the port
 - `install.sh` points at the real repository URL
+- HTTP auth no longer forwards the browser's basic-auth credentials to proxied apps: `auth enable` adds `proxy_set_header Authorization ""` and `proxy_hide_header WWW-Authenticate` to every proxied location in scope (also to locations added later with `add-subdir`), removes them on `disable`, and warns that apps using HTTP 401 for their own login cannot sit behind basic auth
 - Input variables are cleared at start-up, so environment values such as `USERNAME` (set by `sudo`) no longer skip prompts or pick the wrong user
 - Domain configs are found whether they are named `<domain>.conf`, `<domain>`, or only list the domain in `server_name`; ambiguous matches are reported instead of guessed
 - `domain add` reuses an existing `<domain>` config (no duplicate `<domain>.conf`) and refuses to overwrite a shared config holding other sites

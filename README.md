@@ -116,6 +116,13 @@ Basic auth only base64-encodes credentials, so enabling it on a domain without H
 Site-wide auth keeps `/.well-known/acme-challenge/` open for certificate renewals. Avoid it on APIs called
 from browsers: CORS preflight requests carry no credentials and would get a 401.
 
+For proxied locations, `auth enable` also adds `proxy_set_header Authorization "";` and
+`proxy_hide_header WWW-Authenticate;` so the basic-auth password is not forwarded to the application.
+Even so, applications with their own login that answer with HTTP 401 (Wazuh, Grafana, OpenSearch/Kibana
+dashboards, ...) do not work behind basic auth: browsers discard the basic-auth credentials on any 401 and
+keep showing the login dialog. Protect those with the app's own login plus a VPN/IP allowlist, or a
+cookie-based gate such as Cloudflare Access or Authelia.
+
 `--proxy-url` accepts `http(s)://host[:port][/path/]` for the `proxy` stack, `add-subdir` and `domain modify`.
 The upstream must be reachable from the VPS. A URL path replaces the matched location (e.g. `/` → `/zabbix/`), so
 `--keep-prefix` cannot be combined with it. Use `--proxy-host-header upstream` when the upstream relies on
